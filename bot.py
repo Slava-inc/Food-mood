@@ -9,7 +9,7 @@ from database import Database
 import re
 
 # Константы для состояний ConversationHandler
-ASKING_DISH_NAME, CONFIRM_DUPLICATE, ASKING_WEIGHT = range(3)
+ASKING_DISH_NAME, CONFIRM_DUPLICATE, ASKING_WEIGHT, ASKING_MOOD = range(4)
 
 logger = logging.getLogger(__name__)
 
@@ -23,10 +23,9 @@ class FoodMoodBot:
         # Команды
         self.application.add_handler(CommandHandler("start", self.start))
         self.application.add_handler(CommandHandler("help", self.help))
-        self.application.add_handler(CommandHandler("mood", self.mood))
         self.application.add_handler(CommandHandler("day", self.day))
 
-        # ConversationHandler для фото -> название и текст -> вес
+        # ConversationHandler для фото -> название
         conv_handler_photo = ConversationHandler(
             entry_points=[MessageHandler(filters.PHOTO, self.handle_photo)],
             states={
@@ -36,6 +35,7 @@ class FoodMoodBot:
             fallbacks=[CommandHandler('cancel', self.cancel)],
         )
 
+        # ConversationHandler для текст -> вес
         conv_handler_text = ConversationHandler(
             entry_points=[MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.Regex(r'^/.*'), self.handle_text_dish)],
             states={
@@ -44,11 +44,22 @@ class FoodMoodBot:
             fallbacks=[CommandHandler('cancel', self.cancel)],
         )
 
+        # ConversationHandler для /mood
+        conv_handler_mood = ConversationHandler(
+            entry_points=[CommandHandler("mood", self.mood)],
+            states={
+                ASKING_MOOD: [MessageHandler(filters.TEXT & filters.Regex(r'^\d+$'), self.handle_mood_response)],
+            },
+            fallbacks=[CommandHandler('cancel', self.cancel)],
+        )
+
+        # Добавляем обработчики в приложение
         self.application.add_handler(conv_handler_photo)
         self.application.add_handler(conv_handler_text)
+        self.application.add_handler(conv_handler_mood)
 
-        # Обработка ответа на /mood
-        self.application.add_handler(MessageHandler(filters.TEXT & filters.Regex(r'^\d+$'), self.handle_mood_response))
+        # Обработка других команд (например, /day)
+        # ... (остальные обработчики)
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
@@ -63,25 +74,6 @@ class FoodMoodBot:
         )
         await update.message.reply_text(help_text)
 
-    async def mood(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        await update.message.reply_text("Как самочувствие сегодня по шкале от 1 до 10?")
-        # Состояние не требуется, так как следующий текст обработается отдельно
-
-    async def handle_mood_response(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        message_text = update.message.text
-        try:
-            mood_value = int(message_text)
-            if 1 <= mood_value <= 10:
-                user = update.effective_user
-                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                self.db.append_mood_record(timestamp, user.id, user.username or user.first_name, mood_value)
-                await update.message.reply_text(f"Самочувствие {mood_value}/10 записано!")
-            else:
-                await update.message.reply_text("Пожалуйста, введите число от 1 до 10.")
-        except ValueError:
-            # Это сообщение может быть не ответом на /mood, игнорируем
-            pass
-
     async def day(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = update.effective_user
         today_date = datetime.now().strftime("%Y-%m-%d")
@@ -93,11 +85,10 @@ class FoodMoodBot:
                 # Предполагаем формат: timestamp, user_id, username, dish_name, photo_url, weight, source, mood
                 time_str = row[0].split(" ")[1] if len(row[0].split(" ")) > 1 else row[0] # HH:MM:SS или YYYY-MM-DD
                 if row[3]: # dish_name
-                    today_records.append(f"{time_str} — {row[3]}")
+                    weight_str = f" ({row[5]}г)" if len(row) > 5 and row[5] else ""
+                    today_records.append(f"{time_str} — {row[3]}{weight_str}")
                 elif len(row) > 7 and row[7]: # mood
                     today_records.append(f"{time_str} — mood: {row[7]}/10")
-                elif len(row) > 5 and row[5]: # weight (from text input)
-                    today_records.append(f"{time_str} — {row[3]} (вес: {row[5]}г)")
 
         if today_records:
             response = "\n".join([f"{i+1}) {record}" for i, record in enumerate(today_records)])
@@ -105,6 +96,28 @@ class FoodMoodBot:
             response = "Сегодня записей нет."
 
         await update.message.reply_text(response)
+
+    async def mood(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await update.message.reply_text("Как самочувствие сегодня по шкале от 1 до 10?")
+        return ASKING_MOOD
+
+    async def handle_mood_response(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        message_text = update.message.text
+        try:
+            mood_value = int(message_text)
+            if 1 <= mood_value <= 10:
+                user = update.effective_user
+                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                # Вызываем метод для записи настроения
+                self.db.append_mood_record(timestamp, user.id, user.username or user.first_name, mood_value)
+                await update.message.reply_text(f"Самочувствие {mood_value}/10 записано!")
+                # Очищаем контекст и завершаем разговор
+                context.user_data.clear()
+                return ConversationHandler.END
+            else:
+                await update.message.reply_text("Пожалуйста, введите число от 1 до 10.")
+        except ValueError:
+            await update.message.reply_text("Пожалуйста, введите число от 1 до 10.")
 
     async def handle_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = update.effective_user
@@ -191,7 +204,6 @@ class FoodMoodBot:
             return ConversationHandler.END
 
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        # photo_url пустой, source = "text"
         self.db.append_text_record(timestamp, user.id, user.username or user.first_name, dish_name, weight)
 
         await update.message.reply_text(f"Блюдо '{dish_name}' (вес: {weight}г) добавлено из текста!")
@@ -206,3 +218,4 @@ class FoodMoodBot:
 
     def run(self):
         self.application.run_polling()
+
